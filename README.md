@@ -98,6 +98,40 @@ Baselines store a truncated SHA-256 fingerprint per finding (never the secret it
 
 By default the scanner skips VCS folders, dependency/build folders (`node_modules`, `.venv`, `dist`, `target`, …), binary files (by extension or NUL-byte sniffing) and files over 2 MB (`--max-bytes` to change). Use `--exclude GLOB` (repeatable) for anything else.
 
+## Scan committed changes
+
+`--git-range BASE HEAD` compares two committed trees. It reports findings in new or updated files whose fingerprint was absent from the corresponding base file. Git-detected renames keep the base file for comparison. Finding locations refer to the head tree. Local edits and staged content do not affect the result.
+
+```bash
+warden scan --git-range "$(git merge-base origin/main HEAD)" HEAD --format github
+```
+
+The range scan accepts `--exclude`, `--max-bytes` and an explicit `--baseline`. It does not load checkout-local ignore patterns or baselines automatically. Inline ignore markers in the committed content still apply. The scan compares the two snapshots, so it cannot find secrets added and removed between them.
+
+This GitHub Actions example uses Warden's own checkout to scan the proposed merge. In another repository, install a reviewed version of Warden before running the same scan command.
+
+```yaml
+name: Review secrets
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Scan proposed merge
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python -m warden scan --git-range "$BASE_SHA" "$GITHUB_SHA" --format github
+```
+
 ## Output formats
 
 | Format | Flag | Use it for |
@@ -139,13 +173,14 @@ Filter by severity with `--min-severity {medium,high,critical}`. Exit codes: `0`
 - **Scans the index, not the working tree.** `--staged` reads `git show :path`, so unstaged fixes cannot hide a secret that is still staged.
 - **Never leaks the secret again.** Findings, snippets, baselines, JSON, SARIF and CI annotations all contain masked values only.
 - **Fast and boring.** Line-by-line regex scanning with compiled patterns; no ASTs, no daemons, no network access.
-- **Tested.** 42 unit and git-integration tests, run against Python 3.10–3.13 on every push — and CI dogfoods `warden scan .` on this repository.
+- **Tested.** Unit and Git integration tests run against Python 3.10–3.13. CI also runs Warden against its own source.
 
 ## Options at a glance
 
 ```text
 warden scan [PATHS ...] [options]
   --staged                 only scan content staged for commit
+  --git-range BASE HEAD    only report new findings between committed trees
   --format {text,json,sarif,github}
   --min-severity {medium,high,critical}
   --baseline PATH          use a fingerprint baseline
@@ -167,7 +202,7 @@ Regex + entropy scanners are a safety net, not a proof of safety. Minified bundl
 ## Development
 
 ```bash
-python -m unittest discover -s tests -v   # 42 tests, no dependencies
+python -m unittest discover -s tests -v
 python -m warden scan .                   # dogfood: clean
 ```
 
