@@ -2,7 +2,7 @@
 
 **Catch leaked API keys, tokens and private keys before they reach your git history.**
 
-A zero-dependency Python CLI that scans files — or just the content you are about to commit — for 25 kinds of credentials. Pure standard library, works on Python 3.10+, runs in milliseconds, and never prints a raw secret to your terminal or CI logs.
+A zero-dependency CLI for scanning local files, staged Git changes, and committed trees for credentials. It runs on Python 3.10+ and masks detected values in reports.
 
 [![CI](https://github.com/0xpwnd69-py/warden/actions/workflows/ci.yml/badge.svg)](https://github.com/0xpwnd69-py/warden/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -32,12 +32,14 @@ cd warden
 python -m warden scan /path/to/your/project
 ```
 
-Or install the `warden` command:
+Install the `warden` command from the current checkout:
 
 ```bash
 pip install .
 warden scan .
 ```
+
+You can also download a wheel from the [GitHub releases page](https://github.com/0xpwnd69-py/warden/releases) and install it with `python -m pip install <wheel-file>`.
 
 `warden scan` exits `0` when clean and `1` when something is found, so it drops into scripts and CI as-is. Running bare `warden` scans the current directory; `warden --staged` is shorthand for `warden scan --staged`.
 
