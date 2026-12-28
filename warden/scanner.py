@@ -492,6 +492,81 @@ def scan_staged(root: str = ".") -> ScanResult:
     return ScanResult(files_scanned=files_scanned, findings=findings)
 
 
+def _git_output(root: str, *args: str) -> bytes:
+    result = _run_git(args, root)
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", "replace").strip()
+        raise RuntimeError(f"git {args[0]} failed: {detail}" if detail else f"git {args[0]} failed")
+    return result.stdout
+
+
+def _commit_id(root: str, ref: str) -> str:
+    result = _git_output(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
+    return result.decode("ascii").strip()
+
+
+def _scan_blob(root: str, blob: str, path: str, max_bytes: int) -> list[Finding] | None:
+    size = int(_git_output(root, "cat-file", "-s", blob))
+    if size > max_bytes:
+        return None
+    data = _git_output(root, "cat-file", "blob", blob)
+    if is_binary_bytes(data):
+        return None
+    return scan_text(data.decode("utf-8", "replace"), path)
+
+
+def scan_commit_range(
+    base: str,
+    head: str,
+    root: str = ".",
+    *,
+    exclude: Sequence[str] = (),
+    max_bytes: int = MAX_FILE_BYTES,
+) -> ScanResult:
+    """Report findings present in changed head blobs and absent from their base versions."""
+    base_id = _commit_id(root, base)
+    head_id = _commit_id(root, head)
+    changes = _git_output(
+        root, "diff", "--raw", "-z", "--no-abbrev", "--no-relative", "--no-ext-diff",
+        "--find-renames", "--diff-filter=AMRT", base_id, head_id, "--",
+    )
+
+    fields = iter(changes.split(b"\0")[:-1])
+    findings: list[Finding] = []
+    files_scanned = 0
+    for record in fields:
+        mode_before, mode_after, oid_before, oid_after, status = record.decode("ascii").split()
+        raw_path = next(fields)
+        if status.startswith("R"):
+            raw_path = next(fields)
+        path = raw_path.decode("utf-8", "replace")
+        parts = path.split("/")
+        if (
+            not mode_after.startswith("100")
+            or Path(path).suffix.lower() in BINARY_EXTENSIONS
+            or any(part in DEFAULT_SKIP_DIRS for part in parts[:-1])
+            or any(fnmatch.fnmatchcase(path, pattern) or fnmatch.fnmatchcase(parts[-1], pattern)
+                   for pattern in exclude)
+        ):
+            continue
+
+        current = _scan_blob(root, oid_after, path, max_bytes)
+        if current is None:
+            continue
+        files_scanned += 1
+        if not current:
+            continue
+
+        known: set[str] = set()
+        if mode_before.startswith(":100"):
+            previous = _scan_blob(root, oid_before, path, max_bytes)
+            known = {item.fingerprint for item in previous or []}
+        findings.extend(item for item in current if item.fingerprint not in known)
+
+    findings.sort(key=lambda item: (item.path, item.line, item.column, item.rule_id))
+    return ScanResult(files_scanned=files_scanned, findings=findings)
+
+
 def load_baseline(path: str | os.PathLike[str]) -> set[str]:
     """Load accepted finding fingerprints from a JSON baseline file."""
     with open(path, "r", encoding="utf-8") as handle:

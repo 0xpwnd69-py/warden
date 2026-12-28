@@ -19,6 +19,7 @@ from .scanner import (
     SEVERITY_RANK,
     load_baseline,
     load_ignore_patterns,
+    scan_commit_range,
     scan_paths,
     scan_staged,
     write_baseline,
@@ -36,14 +37,20 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"warden {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
-    scan = sub.add_parser("scan", help="scan files or staged changes for secrets")
+    scan = sub.add_parser("scan", help="scan files, staged changes, or commits for secrets")
     scan.add_argument(
         "paths",
         nargs="*",
-        default=["."],
         help="files or directories to scan (default: .)",
     )
-    scan.add_argument("--staged", action="store_true", help="only scan content staged for commit")
+    source = scan.add_mutually_exclusive_group()
+    source.add_argument("--staged", action="store_true", help="only scan content staged for commit")
+    source.add_argument(
+        "--git-range",
+        nargs=2,
+        metavar=("BASE", "HEAD"),
+        help="report new findings between two committed trees",
+    )
     scan.add_argument(
         "--format",
         choices=("text", "json", "sarif", "github"),
@@ -117,15 +124,17 @@ def _use_color(no_color: bool) -> bool:
 
 def _cmd_scan(args: argparse.Namespace) -> int:
     rank = SEVERITY_RANK[args.min_severity]
-    ignore_patterns = load_ignore_patterns(".")
     try:
-        if args.staged:
+        if args.git_range:
+            base, head = args.git_range
+            result = scan_commit_range(base, head, exclude=args.exclude, max_bytes=args.max_bytes)
+        elif args.staged:
             result = scan_staged(".")
         else:
             result = scan_paths(
                 args.paths or ["."],
                 exclude=args.exclude,
-                ignore_patterns=ignore_patterns,
+                ignore_patterns=load_ignore_patterns("."),
                 max_bytes=args.max_bytes,
             )
     except (FileNotFoundError, RuntimeError) as exc:
@@ -144,7 +153,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         return 0
 
     baseline_path = args.baseline
-    if baseline_path is None and Path(BASELINE_FILE).is_file():
+    if baseline_path is None and not args.git_range and Path(BASELINE_FILE).is_file():
         baseline_path = BASELINE_FILE
     suppressed = 0
     shown = reported
@@ -216,6 +225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(_normalize_argv(raw))
     try:
         if args.command == "scan":
+            if args.git_range and args.paths:
+                parser.error("--git-range cannot be combined with file paths")
             return _cmd_scan(args)
         if args.command == "rules":
             return _cmd_rules()

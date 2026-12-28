@@ -32,6 +32,7 @@ from warden.scanner import (
     load_baseline,
     load_ignore_patterns,
     mask_secret,
+    scan_commit_range,
     scan_paths,
     scan_staged,
     scan_text,
@@ -441,6 +442,68 @@ class GitIntegrationTests(unittest.TestCase):
     def _git(self, *args: str) -> None:
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1")
         subprocess.run(["git", *args], cwd=self.tmp, check=True, capture_output=True, env=env)
+
+    def _commit(self, label: str) -> None:
+        self._git("add", "--all")
+        self._git(
+            "-c", "user.name=Warden Test", "-c", "user.email=warden@example.invalid",
+            "-c", "commit.gpgsign=false", "-c", "core.hooksPath=.git/no-test-hooks",
+            "commit", "-qm", label,
+        )
+
+    def test_commit_range_reports_new_values_at_head_locations(self):
+        old = "token = " + _gh() + "\n"
+        new = "token = ghp" + "_" + _rand(36, seed=12) + "\n"
+        target = self.tmp / "app settings.env"
+        target.write_text(old, encoding="utf-8")
+        (self.tmp / "removed.env").write_text(old, encoding="utf-8")
+        self._commit("base")
+
+        (self.tmp / "removed.env").unlink()
+        target.write_text("# configuration\n" + old + new, encoding="utf-8")
+        self._commit("head")
+        target.write_text("clean in checkout\n", encoding="utf-8")
+        self._git("add", "--all")
+        (self.tmp / "nested").mkdir()
+
+        result = scan_commit_range("HEAD~1", "HEAD", str(self.tmp / "nested"))
+        self.assertEqual(result.files_scanned, 1)
+        self.assertEqual([(item.path, item.line) for item in result.findings], [(target.name, 3)])
+        self.assertNotIn(new.strip(), result.findings[0].snippet)
+
+    def test_commit_range_preserves_existing_findings_on_rename_and_checks_new_files(self):
+        old = "token = " + _gh() + "\n"
+        (self.tmp / "before.env").write_text(old, encoding="utf-8")
+        self._commit("base")
+        self._git("mv", "before.env", "after.env")
+        (self.tmp / "new file.env").write_text("# copied setting\n" + old, encoding="utf-8")
+        (self.tmp / "binary").write_bytes(b"\0" + old.encode("utf-8"))
+        self._commit("head")
+
+        result = scan_commit_range("HEAD~1", "HEAD", str(self.tmp))
+        self.assertEqual(result.files_scanned, 2)
+        self.assertEqual([item.path for item in result.findings], ["new file.env"])
+        self.assertEqual(
+            scan_commit_range("HEAD~1", "HEAD", str(self.tmp), exclude=["new*"]).findings, [],
+        )
+        result = scan_commit_range("HEAD~1", "HEAD", str(self.tmp), max_bytes=1)
+        self.assertEqual(result.files_scanned, 0)
+
+    def test_commit_range_cli_requires_valid_refs_and_ignores_implicit_baseline(self):
+        (self.tmp / "clean.txt").write_text("clean\n", encoding="utf-8")
+        self._commit("base")
+        secret = "token = " + _gh() + "\n"
+        (self.tmp / "new.env").write_text(secret, encoding="utf-8")
+        write_baseline(self.tmp / ".warden-baseline.json", scan_text(secret, "new.env"))
+        self._commit("head")
+
+        with _chdir(self.tmp):
+            code, out, _ = _run_cli("scan", "--git-range", "HEAD~1", "HEAD", "--format", "json")
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(out)["findings"][0]["path"], "new.env")
+            code, _, err = _run_cli("scan", "--git-range", "missing-ref", "HEAD")
+            self.assertEqual(code, 2)
+            self.assertIn("git rev-parse failed", err)
 
     def test_scan_staged_only_reads_the_index(self):
         (self.tmp / "staged.env").write_text("token = " + _gh() + "\n", encoding="utf-8")
